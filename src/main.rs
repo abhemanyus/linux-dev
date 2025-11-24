@@ -1,34 +1,48 @@
 #![no_std]
 #![no_main]
 
-use core::arch::asm;
-use core::mem::MaybeUninit;
+use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
-use core::ptr::null_mut;
+
+global_asm!(
+    r#"
+    .global memset
+memset:
+    test    rdx, rdx          # if len == 0, return
+    je      .done
+
+    mov     al, sil           # copy fill byte (2nd arg, low 8 bits of RSI)
+    mov     rax, rdi          # save dst for return
+
+    cld                       # clear direction flag
+    rep stosb                 # store AL into [RDI], RCX times
+.done:
+    ret
+"#
+);
 
 #[repr(C)]
-pub struct Sigsys {
-    pub call_addr: *mut core::ffi::c_void, // void *
-    pub syscall: i32,                      // int
-    pub arch: u32,                         // unsigned int
+#[derive(Default)]
+pub struct Siginfo {
+    pub si_signo: i32,
+    pub si_errno: i32,
+    pub si_code: i32,
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn main() {
-    let mut command: [MaybeUninit<u8>; 255] = unsafe { MaybeUninit::uninit().assume_init() };
+pub extern "C" fn _start() {
+    let mut command = [0u8; 255];
 
-    let command_ptr = command.as_mut_ptr() as *mut u8;
-    let command: &mut [u8; 255] = unsafe { &mut *command_ptr.cast() };
     let mut fork_result;
     loop {
         write(b"$ ");
-        let count = read(command);
-        unsafe {
-            *command.get_unchecked_mut(count - 1) = 0;
+        let count = read(&mut command);
+        if let Some(last) = command.get_mut(count.wrapping_sub(1)) {
+            *last = 0;
         }
         fork_result = fork();
         if fork_result == 0 {
-            execve(command);
+            execve(&command);
             break;
         } else {
             waitid();
@@ -51,11 +65,7 @@ fn _exit(code: i64) {
 
 #[inline]
 fn waitid() {
-    let sig: Sigsys = Sigsys {
-        call_addr: null_mut(),
-        syscall: 0,
-        arch: 0,
-    };
+    let sig = Siginfo::default();
     unsafe {
         asm!(
             "mov rax, 247",
@@ -98,14 +108,14 @@ fn execve(command: &[u8]) {
 }
 
 #[inline]
-fn write(command: &[u8]) {
+fn write(out: &[u8]) {
     unsafe {
         asm!(
             "mov rax, 1",
             "syscall",
             in("rdi") 1,
-            in("rsi") command.as_ptr(),
-            in("rdx") command.len(),
+            in("rsi") out.as_ptr(),
+            in("rdx") out.len(),
             lateout("rax") _
         )
     }
